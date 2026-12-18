@@ -1,0 +1,10 @@
+# Dependencies
+my-app/node_modules/
+**/node_modules/
+
+# Terraform
+*.tfstate
+*.tfstate.*
+.terraform/
+*.tfvars
+!*.tfvars.example
