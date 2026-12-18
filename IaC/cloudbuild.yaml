@@ -1,0 +1,114 @@
+
+steps:
+  # Build the unified image from the repo root Dockerfile.
+  - name: 'gcr.io/cloud-builders/docker'
+    id: build-image
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_APP_NAME}:$BUILD_ID
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_APP_NAME}:latest
+      - --build-arg
+      - VITE_API_URL=${_VITE_API_URL}
+      - .
+
+  # container vulnerability scan in Artifact Registry
+  - name: 'gcr.io/cloud-builders/gcloud'
+    id: scan-image
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        gcloud artifacts docker images scan \
+          ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_APP_NAME}:$BUILD_ID \
+          --location=${_AR_LOCATION} --quiet
+
+  # Push both tags
+  - name: 'gcr.io/cloud-builders/docker'
+    id: push-image
+    waitFor: ['scan-image']
+    args: ['push', '--all-tags', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_APP_NAME}']
+
+  # Deploy new revision with a unique tag, NO TRAFFIC yet (safe rollout)
+  - name: 'gcr.io/cloud-builders/gcloud'
+    id: deploy-no-traffic
+    waitFor: ['push-image']
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        TAG="canary-$BUILD_ID"
+        gcloud run deploy ${_SERVICE} \
+          --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_APP_NAME}:$BUILD_ID \
+          --region=${_REGION} \
+          --platform=managed \
+          --allow-unauthenticated \
+          --tag=$TAG \
+          --no-traffic \
+          --cpu=1 --memory=256Mi --timeout=300 --concurrency=80 \
+          --min-instances=0 --max-instances=10
+
+  # Health check the tagged URL before switching traffic
+  - name: 'gcr.io/cloud-builders/gcloud'
+    id: health-check
+    waitFor: ['deploy-no-traffic']
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        TAG="canary-$BUILD_ID"
+        CANDIDATE_URL=$(gcloud run services describe ${_SERVICE} --region=${_REGION} \
+          --format="value(status.traffic[?tag='$TAG'].url)")
+        echo "Testing $CANDIDATE_URL"
+        for i in {1..30}; do
+          if curl -fsS "$CANDIDATE_URL${_HEALTH_PATH}" > /dev/null; then
+            echo "Health check passed"; exit 0
+          fi
+          echo "Attempt $i: not ready; sleeping 10s"; sleep 10
+        done
+        echo "Health check FAILED"; exit 1
+
+  # Switch 100% traffic to the healthy tagged revision
+  - name: 'gcr.io/cloud-builders/gcloud'
+    id: switch-traffic
+    waitFor: ['health-check']
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        TAG="canary-$BUILD_ID"
+        gcloud run services update-traffic ${_SERVICE} \
+          --region=${_REGION} --to-tags $TAG=100
+
+  # Final smoke check on the live (traffic) URL
+  - name: 'gcr.io/cloud-builders/gcloud'
+    id: final-smoke
+    waitFor: ['switch-traffic']
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        LIVE_URL=$(gcloud run services describe ${_SERVICE} --region=${_REGION} \
+          --format='value(status.url)')
+        echo "Live URL: $LIVE_URL"
+        curl -fsS "$LIVE_URL${_HEALTH_PATH}" > /dev/null
+
+images:
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_APP_NAME}:$BUILD_ID'
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_APP_NAME}:latest'
+
+substitutions:
+  _REGION: 'asia-southeast1'
+  _AR_LOCATION: 'asia'
+  _REPOSITORY: 'tutorials-repo'
+  _APP_NAME: 'app'          # image name
+  _SERVICE: 'tutorials-dev-api'       # Cloud Run service name
+  _VITE_API_URL: '/api'               # baked into FE during docker build (matches your Dockerfile)
+  _HEALTH_PATH: '/api/health'         # change if your health endpoint differs
+
+options:
+  machineType: 'E2_HIGHCPU_8'
+  logging: CLOUD_LOGGING_ONLY
+
+timeout: '1200s'
